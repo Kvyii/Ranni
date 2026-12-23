@@ -19,12 +19,14 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -79,7 +81,7 @@ class HistoryViewModelTest {
     }
 
     @Test
-    fun `graphData produces one point per day over the timeline`() = runTest {
+    fun `graphData only stores points where the score changes`() = runTest {
         val today = LocalDate.now()
         // Single climb logged today
         climbDao.setClimbs(listOf(
@@ -88,13 +90,18 @@ class HistoryViewModelTest {
         // 3-month timeline (default)
         metricsDao.setConfig(MetricsConfig(timelineMonths = 3, months = 2, topK = 5))
 
-        val points = viewModel.graphData.first()
-        // Should have one point for each day from (today - 3 months) to today inclusive
-        val expectedStart = today.minusMonths(3)
-        val expectedDays = java.time.temporal.ChronoUnit.DAYS.between(expectedStart, today).toInt() + 1
-        assertEquals("One GraphPoint per day in timeline", expectedDays, points.size)
-        assertEquals("First point date matches timeline start", expectedStart, points.first().date)
-        assertEquals("Last point date is today", today, points.last().date)
+        // The line starts at 0 on the Monday of the week before the first climb's week
+        val lineStart = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).minusWeeks(1)
+        assertEquals(
+            listOf(
+                GraphPoint(lineStart, 0f),
+                // End of the flat run, so the line doesn't start rising before the climb
+                GraphPoint(today.minusDays(1), 0f),
+                // One 100-point climb averaged over the top 5
+                GraphPoint(today, 20f)
+            ),
+            viewModel.graphData.first()
+        )
     }
 
     @Test
@@ -325,14 +332,14 @@ class HistoryViewModelTest {
     }
 
     @Test
-    fun `weeklyActivity excludes data outside the timeline`() = runTest {
+    fun `weeklyActivity excludes data older than the graph can be dragged to`() = runTest {
         val today = LocalDate.now()
-        val wayOld = today.minusMonths(6)
+        val wayOld = today.minusMonths(MAX_HISTORY_MONTHS + 1L)
 
         climbDao.setClimbs(listOf(
             ClimbLog(id = 1, color = "Blue", score = 100, loggedAt = wayOld.toEpochMillis()),
         ))
-        // 1-month timeline — the 6-month-old climb should not appear
+        // Beyond the drag limit — the climb should not appear
         metricsDao.setConfig(MetricsConfig(timelineMonths = 1, topK = 5))
 
         val weeks = viewModel.weeklyActivity.first()
@@ -461,18 +468,97 @@ class HistoryViewModelTest {
     }
 
     @Test
-    fun `weeklyActivity excludes injuries outside the timeline`() = runTest {
+    fun `weeklyActivity excludes injuries older than the graph can be dragged to`() = runTest {
         val today = LocalDate.now()
-        val old = today.minusMonths(6)
+        val old = today.minusMonths(MAX_HISTORY_MONTHS + 1L)
 
         injuryDao.setInjuries(listOf(
             InjuryLog(id = 1, severity = InjurySeverity.SEVERE.name, loggedAt = old.toEpochMillis())
         ))
-        // 1-month timeline — the old injury should not appear
+        // Beyond the drag limit — the old injury should not appear
         metricsDao.setConfig(MetricsConfig(timelineMonths = 1, topK = 5))
 
         val weeks = viewModel.weeklyActivity.first()
         val totalInjuries = weeks.sumOf { it.injuries.size }
         assertEquals("Old injury excluded from all weeks", 0, totalInjuries)
+    }
+
+    // ────────────────────────────────────────────────────────────────────────
+    //  Draggable history tests
+    // ────────────────────────────────────────────────────────────────────────
+
+    @Test
+    fun `graph data and dots reach back past the visible window`() = runTest {
+        val old = LocalDate.now().minusMonths(10)
+        climbDao.setClimbs(listOf(
+            ClimbLog(id = 1, color = "Blue", score = 100, loggedAt = old.toEpochMillis())
+        ))
+        metricsDao.setConfig(MetricsConfig(timelineMonths = 3, months = 2, topK = 1))
+
+        assertEquals("Line covers the old climb", 100f, viewModel.graphData.first().valueOn(old), 0.01f)
+        val oldWeek = old.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        val week = viewModel.weeklyActivity.first().first { it.weekStart == oldWeek }
+        assertEquals("Dots cover the old climb", 1, week.climbColors.size)
+    }
+
+    @Test
+    fun `graphHistoryStart is null without logs`() = runTest {
+        assertNull(viewModel.graphHistoryStart.first())
+    }
+
+    @Test
+    fun `graphHistoryStart is the Monday a week before the oldest log of any kind`() = runTest {
+        val today = LocalDate.now()
+        val oldest = today.minusMonths(7)
+        climbDao.setClimbs(listOf(
+            ClimbLog(id = 1, color = "Blue", score = 100, loggedAt = today.minusMonths(2).toEpochMillis())
+        ))
+        injuryDao.setInjuries(listOf(
+            InjuryLog(id = 1, severity = InjurySeverity.MILD.name, loggedAt = oldest.toEpochMillis())
+        ))
+
+        val expected = oldest.minusWeeks(1).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        assertEquals(expected, viewModel.graphHistoryStart.first())
+    }
+
+    @Test
+    fun `graphHistoryStart is capped at the maximum history`() = runTest {
+        val today = LocalDate.now()
+        climbDao.setClimbs(listOf(
+            ClimbLog(id = 1, color = "Blue", score = 100, loggedAt = today.minusYears(6).toEpochMillis())
+        ))
+
+        val expected = today.minusMonths(MAX_HISTORY_MONTHS.toLong())
+            .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        assertEquals(expected, viewModel.graphHistoryStart.first())
+    }
+
+    @Test
+    fun `above-median filter uses the window the graph was dragged to`() = runTest {
+        val today = LocalDate.now()
+        val old = today.minusMonths(12)
+        // Recent climbs all outscore the old ones, so the present-day median hides every old climb
+        climbDao.setClimbs(listOf(
+            ClimbLog(id = 1, color = "Green", score = 50, loggedAt = old.toEpochMillis()),
+            ClimbLog(id = 2, color = "Blue", score = 100, loggedAt = old.toEpochMillis()),
+            ClimbLog(id = 3, color = "Pink", score = 500, loggedAt = today.toEpochMillis()),
+            ClimbLog(id = 4, color = "Orange", score = 600, loggedAt = today.toEpochMillis()),
+        ))
+        metricsDao.setConfig(MetricsConfig(timelineMonths = 3, showAboveMedianOnly = true))
+        val oldWeek = old.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        suspend fun oldDots() = viewModel.weeklyActivity.first()
+            .first { it.weekStart == oldWeek }.climbColors.map { it.second }
+
+        assertEquals("Hidden by the present-day median", emptyList<String>(), oldDots())
+
+        // Drag until the window ends a month after the old climbs
+        viewModel.onGraphWindowSettled(ChronoUnit.DAYS.between(old.plusMonths(1), today).toInt())
+        assertEquals("Judged against their own window", listOf("Blue"), oldDots())
+    }
+
+    @Test
+    fun `a saved 24 month timeline falls back to 12 months`() = runTest {
+        metricsDao.setConfig(MetricsConfig(timelineMonths = 24))
+        assertEquals(12, MetricsRepository(metricsDao).getConfig().first().timelineMonths)
     }
 }

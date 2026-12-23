@@ -77,6 +77,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.DayOfWeek
 import java.time.format.TextStyle
+import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 
@@ -917,13 +918,14 @@ private fun ProgressTab(viewModel: HistoryViewModel) {
     val topClimbs by viewModel.topClimbs.collectAsState()
     val weeklyActivity by viewModel.weeklyActivity.collectAsState()
     val config by viewModel.metricsConfig.collectAsState()
+    val historyStart by viewModel.graphHistoryStart.collectAsState()
 
-    // Dots only shown on short timelines (3m/6m), too dense on 12m/24m
+    // Dots only shown on short timelines (3m/6m), too dense on 12m
     val dotsEnabled = config.timelineMonths <= 6
 
     // Axis bounds match the full weekly-activity window so dots are never clipped when
     // the graph line starts after the timeline start (first climb date is mid-week).
-    // Must mirror computeWeeklyActivity's firstMonday calculation exactly.
+    // This is the window's resting position; dragging the dates shifts both bounds back.
     val axisMinDate = remember(config.timelineMonths) {
         LocalDate.now()
             .minusMonths(config.timelineMonths.toLong())
@@ -934,6 +936,11 @@ private fun ProgressTab(viewModel: HistoryViewModel) {
     // would hide the climb-dot column (shifted right of center) while the exercise
     // column (shifted left of center) remains visible.
     val axisMaxDate = LocalDate.now().with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY))
+
+    // The window can be dragged back until its left edge reaches the oldest viewable week.
+    // Zero (no dragging) when all logged history already fits in the window.
+    val maxPanDays = historyStart
+        ?.let { ChronoUnit.DAYS.between(it, axisMinDate).toInt().coerceAtLeast(0) } ?: 0
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Graph with weekly dot overlay — top half of available space
@@ -946,11 +953,15 @@ private fun ProgressTab(viewModel: HistoryViewModel) {
             secondaryData = flashGraphData,
             axisMinDate = axisMinDate,
             axisMaxDate = axisMaxDate,
+            maxPanDays = maxPanDays,
+            onWindowSettled = viewModel::onGraphWindowSettled,
+            // No bottom padding: the graph's draggable date strip fills that space instead.
+            // No side padding either: the graph insets its own content, so that its touch area
+            // can reach the edges of the screen.
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
-                .padding(horizontal = 16.dp)
-                .padding(top = 16.dp, bottom = 16.dp)
+                .padding(top = 16.dp)
         )
 
         HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))

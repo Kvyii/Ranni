@@ -45,6 +45,9 @@ private val MONTHS_TO_DAYS = mapOf(
 /** Returns the day count for [months], falling back to months * 30 for any unlisted value. */
 internal fun monthsToDays(months: Int): Long = (MONTHS_TO_DAYS[months] ?: (months * 30)).toLong()
 
+/** How far before today the Progress graph can be dragged, whatever its window length. */
+internal const val MAX_HISTORY_MONTHS = 24
+
 data class GraphPoint(val date: LocalDate, val value: Float)
 
 /** Per-grade stats row for the Stats tab histogram. */
@@ -123,7 +126,9 @@ class HistoryViewModel(
     // (flash climbs are always a strict subset of all climbs) on any single date.
     private val graphSeries: StateFlow<Pair<List<GraphPoint>, List<GraphPoint>>> =
         combine(climbLogs, metricsConfig) { climbs, config ->
-            computeGraphPointSeries(climbs, config.months, config.topK, config.timelineMonths)
+            // Covers the whole draggable range, not just the visible window, so dragging the
+            // graph only moves the viewport and never has to recompute the lines.
+            computeGraphPointSeries(climbs, config.months, config.topK, MAX_HISTORY_MONTHS)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList<GraphPoint>() to emptyList())
 
     val graphData: StateFlow<List<GraphPoint>> = graphSeries
@@ -147,13 +152,43 @@ class HistoryViewModel(
             .take(MAX_DISPLAY_CLIMBS)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    /** Weekly activity dots: combines climbs + sessions + injuries, grouped by Mon-Sun weeks. */
+    /**
+     * Earliest Monday the Progress graph can be dragged back to: one week before the oldest log
+     * (so the line's ramp up from zero is visible), but never beyond [MAX_HISTORY_MONTHS].
+     * Null when nothing has been logged, i.e. there is nothing to drag to.
+     */
+    val graphHistoryStart: StateFlow<LocalDate?> =
+        combine(climbLogs, logs, injuryLogs) { climbs, sessions, injuries ->
+            val oldest = listOfNotNull(
+                climbs.minOfOrNull { it.loggedAt },
+                sessions.minOfOrNull { it.completedAt },
+                injuries.minOfOrNull { it.loggedAt }
+            ).minOrNull() ?: return@combine null
+            Instant.ofEpochMilli(oldest).atZone(ZoneId.systemDefault()).toLocalDate()
+                .minusWeeks(1)
+                .coerceAtLeast(LocalDate.now().minusMonths(MAX_HISTORY_MONTHS.toLong()))
+                .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    // How many days before today the graph window currently ends. Only the "above median" dot
+    // filter depends on it, so it is updated when a drag settles rather than on every frame.
+    private val graphWindowOffsetDays = MutableStateFlow(0)
+
+    /** Called when the Progress graph comes to rest [offsetDays] before the present. */
+    fun onGraphWindowSettled(offsetDays: Int) {
+        graphWindowOffsetDays.value = offsetDays
+    }
+
+    /**
+     * Weekly activity dots: combines climbs + sessions + injuries, grouped by Mon-Sun weeks.
+     * Covers the whole draggable range; the graph draws only the weeks inside its window.
+     */
     val weeklyActivity: StateFlow<List<WeekActivity>> =
-        combine(climbLogs, logs, injuryLogs, metricsConfig) { climbs, sessions, injuries, config ->
+        combine(climbLogs, logs, injuryLogs, metricsConfig, graphWindowOffsetDays) { climbs, sessions, injuries, config, offsetDays ->
             // Pass filterRepeats and showAboveMedianOnly so dot rendering respects both preferences.
             computeWeeklyActivity(
                 climbs, sessions, injuries,
-                config.topK, config.timelineMonths,
+                config.topK, config.timelineMonths, offsetDays,
                 config.filterRepeats, config.showAboveMedianOnly,
                 config.showExerciseDots
             )
@@ -427,14 +462,14 @@ private fun computeGraphPointSeries(
     climbs: List<ClimbLog>,
     n: Int,
     k: Int,
-    timelineMonths: Int
+    historyMonths: Int
 ): Pair<List<GraphPoint>, List<GraphPoint>> {
     if (climbs.isEmpty() || n <= 0 || k <= 0) return emptyList<GraphPoint>() to emptyList()
 
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now()
-    val startDate = today.minusMonths(timelineMonths.toLong())
-    // Begin computing one full rolling-window-width before the visible timeline start so the
+    val startDate = today.minusMonths(historyMonths.toLong())
+    // Begin computing one full rolling-window-width before the earliest visible date so the
     // curve has real lead-in trend data approaching the Y axis, instead of the first plotted
     // point already being a flat, fully-averaged value with no history behind it. The renderer
     // (MetricsGraph) clips anything before startDate, so these lead-in points are invisible —
@@ -562,10 +597,11 @@ private const val MAX_CLIMB_DOTS = 24
 private const val MAX_INJURY_SKULLS = 3
 
 /**
- * Groups climbs, sessions, and injuries into Mon-Sun weeks over the timeline range.
+ * Groups climbs, sessions, and injuries into Mon-Sun weeks over the last [MAX_HISTORY_MONTHS].
  *
  * When [showAboveMedianOnly] is true:
- *   - The median score is computed across all dot-eligible climbs in the timeline window.
+ *   - The median score is computed across all dot-eligible climbs in the visible graph window:
+ *     [timelineMonths] long, ending [windowOffsetDays] before today.
  *   - Each week's climbColors contains only climbs strictly above that median (capped at MAX_CLIMB_DOTS).
  *   - belowMedianCount records how many climbs were at or below the median for that week.
  *     A value of 0 means every climb in the week beat the median (rendered as a star in the graph).
@@ -578,27 +614,31 @@ private fun computeWeeklyActivity(
     injuries: List<InjuryLog>,
     topK: Int,
     timelineMonths: Int,
+    windowOffsetDays: Int,
     filterRepeats: Boolean = false,         // Excludes REPEAT climbs from dot rendering when true
     showAboveMedianOnly: Boolean = false,    // Filters dots to above-median climbs when true
     showExerciseDots: Boolean = true        // When true, truncated exercise sessions are counted in hiddenCount
 ): List<WeekActivity> {
     val zone = ZoneId.systemDefault()
     val today = LocalDate.now()
-    val startDate = today.minusMonths(timelineMonths.toLong())
+    // Visible graph window — used for the median only
+    val windowEnd = today.minusDays(windowOffsetDays.toLong())
+    val windowStart = windowEnd.minusMonths(timelineMonths.toLong())
 
-    // Snap start to the Monday on or before startDate
-    val firstMonday = startDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    // Weeks are built for everything the graph can be dragged to, starting on a Monday
+    val firstMonday = today.minusMonths(MAX_HISTORY_MONTHS.toLong())
+        .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
 
     // Filter REPEAT climbs for dot rendering only; sessions and injuries are unaffected.
     val dotClimbs = if (filterRepeats) climbs.filter { it.climbType != ClimbType.REPEAT.name } else climbs
 
-    // Compute the median score across all dot-eligible climbs within the timeline window.
+    // Compute the median score across all dot-eligible climbs within the visible window.
     // Used only when showAboveMedianOnly is on; a Float avoids integer truncation at the midpoint.
     val medianScore: Float = if (showAboveMedianOnly) {
         val windowScores = dotClimbs
             .filter {
                 val date = Instant.ofEpochMilli(it.loggedAt).atZone(zone).toLocalDate()
-                !date.isBefore(startDate) && !date.isAfter(today)
+                !date.isBefore(windowStart) && !date.isAfter(windowEnd)
             }
             .map { it.score }
             .sorted()
@@ -617,7 +657,7 @@ private fun computeWeeklyActivity(
         0f  // Unused when feature is off
     }
 
-    // Group climbs by their week's Monday (within timeline range)
+    // Group climbs by their week's Monday (within the draggable range)
     val climbsByWeek = dotClimbs.mapNotNull { climb ->
         val date = Instant.ofEpochMilli(climb.loggedAt).atZone(zone).toLocalDate()
         if (date.isBefore(firstMonday) || date.isAfter(today)) return@mapNotNull null

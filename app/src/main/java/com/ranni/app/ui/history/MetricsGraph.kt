@@ -1,14 +1,35 @@
 package com.ranni.app.ui.history
 
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.rememberScrollableState
+import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -16,18 +37,27 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.lerp
 import com.ranni.app.R
 import com.ranni.app.data.model.InjurySeverity
 import com.ranni.app.data.model.isOutlineGym
@@ -43,6 +73,24 @@ private val dateFormatter = DateTimeFormatter.ofPattern("dd/MM/yy")
 
 /** Number of straight-line samples used to flatten each cubic segment in [appendSmoothRun]. */
 private const val CURVE_SAMPLES_PER_SEGMENT = 12
+
+/** Off-screen points kept on each side of the window so the curve's edge slopes stay correct. */
+private const val CURVE_EDGE_POINTS = 8
+
+/** Gap between the graph's visible content and the sides of the screen. */
+private val SIDE_PADDING = 16.dp
+
+// Plot margins inside the canvas. The side ones include SIDE_PADDING because the canvas and its
+// touch layers run the full width of the screen, so drags can start right at its edges. The top
+// one holds the score readout, so it never covers the lines; the bottom one holds the week ticks
+// and dates.
+private val PLOT_MARGIN_LEFT = SIDE_PADDING + 34.dp
+private val PLOT_MARGIN_RIGHT = SIDE_PADDING + 8.dp
+private val PLOT_MARGIN_TOP = 26.dp
+private val PLOT_MARGIN_BOTTOM = 44.dp
+
+/** Height of the draggable date area: the bottom margin, topped up to a 48dp touch target. */
+private val DATE_STRIP_HEIGHT = 48.dp
 
 /**
  * Builds the main line's path: straight through every segment where both endpoints are at
@@ -188,6 +236,10 @@ fun MetricsGraph(
     // starts later (first climb date). Defaults to data range if not provided.
     axisMinDate: LocalDate? = null,
     axisMaxDate: LocalDate? = null,
+    // How many days into the past the window can be dragged by the date area; 0 disables it.
+    maxPanDays: Int = 0,
+    // Called with the window's distance from the present, in days, whenever it comes to rest.
+    onWindowSettled: (offsetDays: Int) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (data.isEmpty()) {
@@ -202,7 +254,7 @@ fun MetricsGraph(
             text = title,
             style = MaterialTheme.typography.titleSmall,
             textAlign = TextAlign.Center,
-            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)
+            modifier = Modifier.fillMaxWidth().padding(horizontal = SIDE_PADDING).padding(bottom = 4.dp)
         )
 
         val lineColor = MaterialTheme.colorScheme.primary
@@ -220,7 +272,14 @@ fun MetricsGraph(
         // Hairline ring drawn over every filled dot for contrast on light and dark themes
         val dotOutlineColor = MaterialTheme.colorScheme.outline
         val labelStyle = TextStyle(fontSize = 10.sp, color = labelColor)
-        val textMeasurer = rememberTextMeasurer()
+        val readoutStyle = TextStyle(fontSize = 12.sp, color = labelColor)
+        // Cache large enough for every label in one frame, so dragging re-measures only new text
+        val textMeasurer = rememberTextMeasurer(cacheSize = 64)
+        val readoutValueStyle = SpanStyle(
+            color = MaterialTheme.colorScheme.onSurface,
+            fontWeight = FontWeight.Bold
+        )
+        val backgroundColor = MaterialTheme.colorScheme.background
 
         // Pre-colored skull painters resolved once in Composable scope for use inside Canvas
         val skullPainters = mapOf(
@@ -230,40 +289,88 @@ fun MetricsGraph(
             InjurySeverity.DEATH    to painterResource(R.drawable.skull_death),
         )
 
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val leftPadding = 34.dp.toPx()
-            val bottomPadding = 28.dp.toPx()
-            val topPadding = 8.dp.toPx()
-            val rightPadding = 8.dp.toPx()
+        // Use explicit axis bounds when provided so dots span the full weekly-activity range
+        // even when the line starts later (i.e. the first climb date is after the timeline start).
+        // Add a half-week margin on each side so the first/last columns never land at the edges
+        val axisStartDate = axisMinDate ?: data.first().date
+        val axisEndDate = axisMaxDate ?: data.last().date
+        val minDate = axisStartDate.minusDays(4)
+        val maxDate = axisEndDate.plusDays(4)
+        val totalDays = ChronoUnit.DAYS.between(minDate, maxDate).toFloat().coerceAtLeast(1f)
 
-            val plotWidth = size.width - leftPadding - rightPadding
-            val plotHeight = size.height - bottomPadding - topPadding
+        // How far the window has been dragged into the past; back to the present if it is resized
+        var panDays by remember(minDate, maxDate) { mutableFloatStateOf(0f) }
+        // Date picked by touching the plot; null follows the current date
+        var selectedDate by remember { mutableStateOf<LocalDate?>(null) }
+
+        // Current date <-> pixel mapping for a canvas [width] pixels wide
+        fun Density.timeAxis(width: Float) = GraphTimeAxis(
+            originDate = minDate,
+            windowDays = totalDays,
+            panDays = panDays,
+            plotLeft = PLOT_MARGIN_LEFT.toPx(),
+            plotWidth = width - PLOT_MARGIN_LEFT.toPx() - PLOT_MARGIN_RIGHT.toPx()
+        )
+
+        // Y-axis scale is driven only by values inside the visible window — off-screen points
+        // must not stretch the scale, or the visible curve gets squashed/clipped against
+        // the top of the plot by a peak that's never actually shown.
+        // Includes the secondary (flash-only) series too, so if it ever peaks higher than
+        // the main line the scale still accommodates it instead of clipping it off-plot.
+        // Derived, so dragging only recomposes when the visible peak actually changes.
+        val dataMaxY by remember(data, secondaryData, minDate, maxDate) {
+            derivedStateOf {
+                // Only dates are needed here, so the axis' pixel size is irrelevant
+                val axis = GraphTimeAxis(minDate, totalDays, panDays, plotLeft = 0f, plotWidth = 1f)
+                listOf(data, secondaryData.orEmpty())
+                    .maxOf { it.peakBetween(axis.firstVisibleDate, axis.lastVisibleDate) }
+                    .coerceAtLeast(1f)
+            }
+        }
+        // Add 10% headroom above the real peak so the curve never renders flush against the
+        // top of the plot — without this, a point exactly at the max value draws at the very
+        // top pixel and reads as if the line were clipped/truncated.
+        // Animated so the scale glides instead of jumping when a drag reveals or hides a peak.
+        val maxY by animateFloatAsState(
+            targetValue = dataMaxY * 1.1f,
+            animationSpec = spring(stiffness = Spring.StiffnessMediumLow, visibilityThreshold = 0.5f),
+            label = "graphMaxY"
+        )
+
+        // Edge swipes over the graph belong to it, not to Android's Back gesture; otherwise a drag
+        // started at the side of the screen leaves the app. Android honours at most 200dp of this
+        // per edge, counted from the bottom up, so the date strip is always covered and a tall
+        // graph may keep Back near its top. Back still works on the rest of the page.
+        BoxWithConstraints(modifier = Modifier.fillMaxSize().systemGestureExclusion()) {
+        val canvasWidth = constraints.maxWidth.toFloat()
+        val density = LocalDensity.current
+
+        // Dragging right (positive delta) pulls older dates into view. Only the part of the
+        // movement that fits within the limits is consumed, which also ends a fling at a limit.
+        val panState = rememberScrollableState { delta ->
+            val pxPerDay = with(density) { timeAxis(canvasWidth) }.pxPerDay
+            if (pxPerDay <= 0f) return@rememberScrollableState 0f
+            val previous = panDays
+            panDays = (previous + delta / pxPerDay).coerceIn(0f, maxPanDays.toFloat())
+            (panDays - previous) * pxPerDay
+        }
+
+        // Report the resting position after each drag/fling, and once on entry (offset 0)
+        val currentOnWindowSettled by rememberUpdatedState(onWindowSettled)
+        LaunchedEffect(panState, minDate, maxDate) {
+            snapshotFlow { panState.isScrollInProgress }.collect { inProgress ->
+                if (!inProgress) currentOnWindowSettled(panDays.toInt())
+            }
+        }
+
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val axis = timeAxis(size.width)
+            val leftPadding = axis.plotLeft
+            val topPadding = PLOT_MARGIN_TOP.toPx()
+            val plotWidth = axis.plotWidth
+            val plotHeight = size.height - PLOT_MARGIN_BOTTOM.toPx() - topPadding
 
             if (plotWidth <= 0 || plotHeight <= 0) return@Canvas
-
-            // Use explicit axis bounds when provided so dots span the full weekly-activity range
-            // even when the line starts later (i.e. the first climb date is after the timeline start).
-            // Add a half-week margin on each side so the first/last columns never land at the edges
-            val axisStartDate = axisMinDate ?: data.first().date
-            val axisEndDate = axisMaxDate ?: data.last().date
-            val minDate = axisStartDate.minusDays(4)
-            val maxDate = axisEndDate.plusDays(4)
-            val totalDays = ChronoUnit.DAYS.between(minDate, maxDate).toFloat().coerceAtLeast(1f)
-
-            // Y-axis scale is driven only by values inside the visible window — points before
-            // axisStartDate exist purely as off-screen lead-in for the line's entry slope and
-            // must not stretch the scale, or the visible curve gets squashed/clipped against
-            // the top of the plot by a peak that's never actually shown.
-            // Includes the secondary (flash-only) series too, so if it ever peaks higher than
-            // the main line the scale still accommodates it instead of clipping it off-plot.
-            val visibleValues = (data + secondaryData.orEmpty())
-                .filter { !it.date.isBefore(axisStartDate) }
-                .map { it.value }
-            val dataMaxY = (visibleValues.maxOrNull() ?: data.maxOf { it.value }).coerceAtLeast(1f)
-            // Add 10% headroom above the real peak so the curve never renders flush against the
-            // top of the plot — without this, a point exactly at the max value draws at the very
-            // top pixel and reads as if the line were clipped/truncated.
-            val maxY = dataMaxY * 1.1f
 
             // Draw Y axis
             drawLine(
@@ -301,43 +408,40 @@ fun MetricsGraph(
                 }
             }
 
-            // X-axis tick marks at every week start, labels at first / middle / last Monday
+            // X-axis tick marks at every week-start Monday. Labels go on this week's Monday and
+            // every half window before it, so two or three are always in view. They belong to
+            // fixed dates, which is what makes them travel with the finger during a drag.
             val axisEndMonday = axisEndDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-            val totalAxisDays = ChronoUnit.DAYS.between(axisStartDate, axisEndMonday)
-            val midMonday = axisStartDate.plusDays(totalAxisDays / 2)
-                .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-            val labelDates = listOf(axisStartDate, midMonday, axisEndMonday)
+            val weeksPerLabel = (ChronoUnit.WEEKS.between(axisStartDate, axisEndMonday) / 2).coerceAtLeast(1)
 
-            // Tick marks at every week-start Monday; labelled ticks are taller and thicker
+            // Labelled ticks are taller and thicker
             val tickHeight = 3.dp.toPx()
             val labelledTickHeight = 6.dp.toPx()
-            var tickMonday = axisStartDate
-            while (!tickMonday.isAfter(axisEndMonday)) {
-                val tickFraction = ChronoUnit.DAYS.between(minDate, tickMonday).toFloat() / totalDays
-                val tickX = leftPadding + tickFraction * plotWidth
-                val isLabelled = tickMonday in labelDates
-                drawLine(
-                    color = axisColor,
-                    start = Offset(tickX, topPadding + plotHeight),
-                    end = Offset(tickX, topPadding + plotHeight + if (isLabelled) labelledTickHeight else tickHeight),
-                    strokeWidth = if (isLabelled) 2.dp.toPx() else 1.dp.toPx()
-                )
-                tickMonday = tickMonday.plusWeeks(1)
-            }
-
-            // Date labels at first, middle, and last Monday
             val labelYOffset = topPadding + plotHeight + labelledTickHeight + 3.dp.toPx()
-            labelDates.forEachIndexed { i, labelDate ->
-                val fraction = ChronoUnit.DAYS.between(minDate, labelDate).toFloat() / totalDays
-                val labelText = labelDate.format(dateFormatter)
-                val measured = textMeasurer.measure(labelText, labelStyle)
-                val anchorX = leftPadding + fraction * plotWidth
-                val x = when (i) {
-                    0 -> anchorX
-                    labelDates.size - 1 -> anchorX - measured.size.width
-                    else -> anchorX - measured.size.width / 2f
+            // Labels slide off past the plot edges instead of popping out with their tick, so
+            // start and stop a little beyond the window.
+            val labelOverhang = 72.dp.toPx()
+            var tickMonday = axis.dateAt(leftPadding)
+                .minusDays((labelOverhang / axis.pxPerDay).toLong())
+                .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+            while (axis.xOf(tickMonday) <= axis.plotRight + labelOverhang) {
+                val tickX = axis.xOf(tickMonday)
+                // No labels after this week: the graph never extends into the future
+                val isLabelled = !tickMonday.isAfter(axisEndMonday) &&
+                    ChronoUnit.WEEKS.between(tickMonday, axisEndMonday) % weeksPerLabel == 0L
+                if (tickX in leftPadding..axis.plotRight && !tickMonday.isAfter(axisEndMonday)) {
+                    drawLine(
+                        color = axisColor,
+                        start = Offset(tickX, topPadding + plotHeight),
+                        end = Offset(tickX, topPadding + plotHeight + if (isLabelled) labelledTickHeight else tickHeight),
+                        strokeWidth = if (isLabelled) 2.dp.toPx() else 1.dp.toPx()
+                    )
                 }
-                drawText(measured, topLeft = Offset(x, labelYOffset))
+                if (isLabelled) {
+                    val measured = textMeasurer.measure(tickMonday.format(dateFormatter), labelStyle)
+                    drawText(measured, topLeft = Offset(tickX - measured.size.width / 2f, labelYOffset))
+                }
+                tickMonday = tickMonday.plusWeeks(1)
             }
 
             // --- Weekly activity dots: drawn on the plot area, rising from X-axis ---
@@ -347,6 +451,11 @@ fun MetricsGraph(
             val dotStep = dotRadius * 2 + dotSpacing  // vertical stride per dot
             val separatorHeight = 1.dp.toPx()  // thin bar between gym groups
             val separatorGap = 5.dp.toPx()     // extra spacing around separators
+
+            // Columns are drawn until fully outside the plot, so they slide under its edges during
+            // a drag. Widest case: exercise and climb columns side by side.
+            val columnReach = dotRadius * 2 + columnGap
+            val visibleWeekX = (leftPadding - columnReach)..(axis.plotRight + columnReach)
 
             // Base Y: just above the X-axis line
             val baseY = topPadding + plotHeight - dotRadius
@@ -366,12 +475,12 @@ fun MetricsGraph(
             // Pass 1: draw truncation labels (★ / count) just above the X-axis, below the first dot.
             // Climb and exercise labels are drawn independently below their respective columns.
             // ★ = nothing hidden; number = how many were hidden beyond the cap.
-            // These must be drawn outside the clipRect below because clipRect clips drawText too.
-            if (showClimbs || showExercises) {
+            // Clipped horizontally only: the plot clip used for the dots below would also cut the
+            // bottoms of these labels.
+            if (showClimbs || showExercises) clipRect(left = leftPadding, right = axis.plotRight) {
                 weeklyActivity.forEach { week ->
-                    val daysBetween = ChronoUnit.DAYS.between(minDate, week.weekStart).toFloat()
-                    val centerX = leftPadding + (daysBetween / totalDays) * plotWidth
-                    if (centerX < leftPadding || centerX > leftPadding + plotWidth) return@forEach
+                    val centerX = axis.xOf(week.weekStart)
+                    if (centerX !in visibleWeekX) return@forEach
 
                     // Recompute column positions the same way the dot pass does
                     val hasExercises = showExercises && week.exerciseCount > 0
@@ -430,14 +539,11 @@ fun MetricsGraph(
                 bottom = topPadding + plotHeight
             ) {
             weeklyActivity.forEach { week ->
-                // X position for this week's Monday on the timeline.
-                // Clamped inward by one dot column's width so the left/right column never
-                // bleeds outside the clip rect when the week lands at the very edge.
-                val daysBetween = ChronoUnit.DAYS.between(minDate, week.weekStart).toFloat()
-                val centerX = leftPadding + (daysBetween / totalDays) * plotWidth
+                // X position for this week's Monday on the timeline
+                val centerX = axis.xOf(week.weekStart)
 
                 // Skip weeks that fall outside the visible plot area
-                if (centerX < leftPadding || centerX > leftPadding + plotWidth) return@forEach
+                if (centerX !in visibleWeekX) return@forEach
 
                 // Determine which columns to draw and their offsets.
                 // hasClimbColumn is true when there are dots OR a below-median label to show,
@@ -588,17 +694,29 @@ fun MetricsGraph(
             }
             } // end clipRect
 
-            // Maps data points to (x, y) pixel positions. Points may fall left of leftPadding
-            // when the first real data date is before the axis window start — that's expected
-            // and handled by the clip below.
-            fun toPoints(series: List<GraphPoint>) = series.map { point ->
-                val x = leftPadding + (ChronoUnit.DAYS.between(minDate, point.date) / totalDays) * plotWidth
-                val y = topPadding + plotHeight - (point.value / maxY) * plotHeight
-                Offset(x, y)
-            }
+            fun yOf(value: Float) = topPadding + plotHeight - (value / maxY) * plotHeight
 
-            // Build the monotone cubic curve from the full point set — including any points
-            // left of the Y axis — so the segment crossing the axis has the correct slope
+            // Maps the visible part of a series to (x, y) pixel positions, plus a few points
+            // beyond each edge — those fall outside the plot and are handled by the clip below.
+            fun toPoints(series: List<GraphPoint>) = series
+                .between(axis.firstVisibleDate, axis.lastVisibleDate, CURVE_EDGE_POINTS)
+                .map { Offset(axis.xOf(it.date), yOf(it.value)) }
+
+            // Score marker: a slight dotted line on the selected date (today by default), drawn
+            // beneath the score lines so it never hides them.
+            val cursor = axis.cursorFor(selectedDate ?: LocalDate.now())
+            drawLine(
+                color = labelColor.copy(alpha = 0.7f),
+                start = Offset(cursor.x, topPadding),
+                end = Offset(cursor.x, topPadding + plotHeight),
+                strokeWidth = 1.5.dp.toPx(),
+                // Near-zero dashes with round caps render as evenly spaced dots
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(0.1f, 4.dp.toPx())),
+                cap = StrokeCap.Round
+            )
+
+            // Build the monotone cubic curve from points on both sides of the plot edges — not
+            // just the visible ones — so the segment crossing the axis has the correct slope
             // instead of being fabricated. The clipRect below then hides everything left of
             // leftPadding, so the visible line meets the Y axis already in motion rather than
             // starting flat/fabricated exactly at the border.
@@ -635,6 +753,89 @@ fun MetricsGraph(
                     style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
             }
+
+            // --- Score readout for the marked date ---
+            // Dots where the marker crosses each line, ringed in the background color so they
+            // stand out from it. Main line last, matching the lines' own stacking order.
+            fun drawCrossing(series: List<GraphPoint>, color: Color) {
+                // Between two days only while the marker waits at an edge mid-drag
+                val value = lerp(series.valueOn(cursor.date), series.valueOn(cursor.date.plusDays(1)), cursor.dayFraction)
+                val center = Offset(cursor.x, yOf(value))
+                drawCircle(backgroundColor, radius = 5.dp.toPx(), center = center)
+                drawCircle(color, radius = 3.5.dp.toPx(), center = center)
+            }
+            secondaryData?.let { drawCrossing(it, secondaryLineColor) }
+            drawCrossing(data, lineColor)
+
+            // One row above the plot: date, then each score keyed by a stroke in its line's color
+            fun score(name: String, series: List<GraphPoint>) = textMeasurer.measure(
+                buildAnnotatedString {
+                    append("$name ")
+                    withStyle(readoutValueStyle) { append(String.format("%.0f", series.valueOn(cursor.date))) }
+                },
+                readoutStyle
+            )
+            val dateText = textMeasurer.measure(cursor.date.format(dateFormatter), readoutStyle)
+            val scores = listOfNotNull(
+                lineColor to score("Max", data),
+                secondaryData?.let { secondaryLineColor to score("Flash", it) }
+            )
+            val keyWidth = 10.dp.toPx()
+            val keyGap = 4.dp.toPx()
+            val entryGap = 12.dp.toPx()
+            val readoutWidth = dateText.size.width +
+                scores.sumOf { (_, text) -> (entryGap + keyWidth + keyGap + text.size.width).toDouble() }.toFloat()
+            // Centered on the marker, but kept within the plot's width
+            var readoutX = (cursor.x - readoutWidth / 2f)
+                .coerceIn(leftPadding, (axis.plotRight - readoutWidth).coerceAtLeast(leftPadding))
+            drawText(dateText, topLeft = Offset(readoutX, 0f))
+            readoutX += dateText.size.width
+            scores.forEach { (color, text) ->
+                readoutX += entryGap
+                drawLine(
+                    color = color,
+                    start = Offset(readoutX, text.size.height / 2f),
+                    end = Offset(readoutX + keyWidth, text.size.height / 2f),
+                    strokeWidth = 2.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                readoutX += keyWidth + keyGap
+                drawText(text, topLeft = Offset(readoutX, 0f))
+                readoutX += text.size.width
+            }
         }
+
+        // Touch layer for the plot: the marker jumps to the touched date and follows the finger,
+        // then stays put. Dates from today onward resolve to null, i.e. back to the default.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(bottom = DATE_STRIP_HEIGHT)
+                .pointerInput(minDate, maxDate) {
+                    fun select(x: Float) {
+                        selectedDate = timeAxis(size.width.toFloat()).dateAt(x)
+                            .takeIf { it.isBefore(LocalDate.now()) }
+                    }
+                    awaitEachGesture {
+                        val down = awaitFirstDown()
+                        down.consume()
+                        select(down.position.x)
+                        drag(down.id) { change ->
+                            change.consume()
+                            select(change.position.x)
+                        }
+                    }
+                }
+        )
+
+        // Touch layer for the dates: dragging moves the window through history, with fling
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(DATE_STRIP_HEIGHT)
+                .scrollable(panState, Orientation.Horizontal, enabled = maxPanDays > 0)
+        )
+        } // end BoxWithConstraints
     }
 }
