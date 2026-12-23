@@ -396,7 +396,7 @@ fun MainContent(
                     )
                 }
                 is ScreenState.Climb -> {
-                    val vm = remember { ClimbViewModel(climbRepo, injuryRepo, gymOrderPrefs, context.applicationContext) }
+                    val vm = remember { ClimbViewModel(climbRepo, injuryRepo, gymOrderPrefs) }
                     ClimbScreen(vm)
                 }
                 is ScreenState.History -> {

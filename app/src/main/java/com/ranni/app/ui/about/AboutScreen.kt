@@ -184,6 +184,20 @@ fun AboutContent() {
 
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
 
+            Text("v3.3.0", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            // Release date
+            Text("23/12/2026", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))
+            ChangelogText("""
+                • History > Progress: drag the dates to look back through your history, up to 24 months
+                • History > Progress: added a dotted marker showing your max and flash scores for any date. It starts on today, and you can touch the graph to move it
+                • History > Progress: the flash line is now solid and darker, instead of dotted
+                • Removed the 24 month timeline option. If you were using it, you'll now see 12 months
+                • Removed the smartwatch app and syncing
+                """.trimIndent())
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+
             Text("v3.2.0", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
             // Release date
             Text("20/07/2026", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f))

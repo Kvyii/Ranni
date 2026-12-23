@@ -5,6 +5,9 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.ranni.app.ui.theme.AppTheme
 
+/** Longest selectable Progress graph window; older history is reached by dragging the date axis. */
+const val MAX_TIMELINE_MONTHS = 12
+
 @Entity(tableName = "metrics_config")
 data class MetricsConfig(
     @PrimaryKey val id: Int = 1,

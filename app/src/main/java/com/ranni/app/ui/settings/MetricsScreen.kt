@@ -11,7 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 
-private val timelineOptions = listOf(3, 6, 12, 24)
+private val timelineOptions = listOf(3, 6, 12)
 
 // Rolling metric window options (months); limited to values present in MONTHS_TO_DAYS map.
 private val monthsOptions = listOf(1, 2, 3)
@@ -112,7 +112,7 @@ fun MetricsScreen(viewModel: MetricsViewModel) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("History timeline", style = MaterialTheme.typography.bodyLarge)
             Text(
-                "How far back the progress graph displays",
+                "How much time the progress graph shows at once. Drag the dates on the graph to look further back.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -130,7 +130,7 @@ fun MetricsScreen(viewModel: MetricsViewModel) {
             // Warning when activity dots are hidden on longer timelines
             if (config.timelineMonths > 6) {
                 Text(
-                    "Activity dots are hidden on 12m and 24m timelines",
+                    "Activity dots are hidden on the 12m timeline",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
